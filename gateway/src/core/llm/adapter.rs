@@ -443,9 +443,40 @@ fn openai_headers(cfg: &LlmClientConfig, api_key: Option<&str>) -> Vec<(String, 
 // OpenAI
 // =============================================================================
 
+/// An assistant turn that said nothing: no content, no tool call (an empty list calls none) and
+/// no function call: how a streamed reply is kept when a reasoning model's thinking spends the
+/// whole `max_tokens`.
+fn said_nothing(message: &ChatMessage) -> bool {
+    message.role == MessageRole::Assistant
+        && message.content.is_none()
+        && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+        && message.function_call.is_none()
+}
+
+/// Send each turn that said nothing with `content: ""` instead of `null` (#66). The wire's
+/// rule is that an assistant `content` is required unless `tool_calls` or `function_call` is
+/// given; a proxy that writes the body again from typed structs drops the `null`, llama.cpp then
+/// refuses the message ("Assistant message must contain either 'content' or 'tool_calls'!") and
+/// mistral.rs refuses a `null` as well, so every later turn of the session failed. An empty
+/// string is taken by all of them. Only the rendered body changes: the history keeps the turn
+/// as it came (render is pure), and every other message is sent exactly as it is kept.
+fn send_said_nothing_as_empty(messages: &[ChatMessage], sent: Option<&mut Value>) {
+    let Some(sent) = sent.and_then(Value::as_array_mut) else {
+        return;
+    };
+    for (message, sent) in messages.iter().zip(sent) {
+        if said_nothing(message)
+            && let Some(sent) = sent.as_object_mut()
+        {
+            sent.insert("content".into(), Value::from(""));
+        }
+    }
+}
+
 /// OpenAI Chat Completions — a pure refactor of the legacy in-client logic
 /// (byte-identical request body, incl. the `max_completion_tokens: 4096`
-/// default when `max_tokens` is unset).
+/// default when `max_tokens` is unset), except that an assistant turn that said
+/// nothing is sent with `content: ""` (`send_said_nothing_as_empty`).
 #[derive(Debug)]
 pub struct OpenAiAdapter;
 
@@ -470,6 +501,7 @@ impl LlmAdapter for OpenAiAdapter {
             "messages": messages,
             "stream": stream,
         });
+        send_said_nothing_as_empty(messages, body.get_mut("messages"));
         let Some(obj) = request_body_object_mut(&mut body, self.kind()) else {
             return RenderedRequest {
                 url: format!("{}/chat/completions", cfg.base_url.trim_end_matches('/')),
@@ -2198,6 +2230,172 @@ mod tests {
             let _ = adapter_for(kind).render_request(&messages, &cfg(None), true, Some("k"));
         }
         assert_eq!(serde_json::to_string(&messages).unwrap(), snapshot);
+    }
+
+    // --- an assistant turn that said nothing (#66) ---
+
+    /// An assistant turn with neither content, tool calls nor a function call: how a streamed
+    /// reply is kept when a reasoning model's thinking spends the whole `max_tokens`.
+    fn said_nothing() -> ChatMessage {
+        let mut nothing = ChatMessage::assistant("");
+        nothing.content = None;
+        nothing
+    }
+
+    /// The OpenAI wire sends an assistant turn that said nothing with `content: ""`. Sent as
+    /// `null`, a proxy that writes the body again drops it, and llama.cpp and mistral.rs refuse
+    /// an assistant message without content or tool calls: every later turn of the session got
+    /// HTTP 400 (#66). An empty tool-call list calls no tool. The tool-calling turn keeps its
+    /// `null`, and the stored history is not touched.
+    #[test]
+    fn openai_sends_a_turn_that_said_nothing_with_an_empty_content() {
+        let mut empty_calls = said_nothing();
+        empty_calls.tool_calls = Some(Vec::new());
+        let mut messages = tool_convo();
+        messages.extend([
+            ChatMessage::assistant("21 degrees."),
+            ChatMessage::user("and Rome?"),
+            said_nothing(),
+            ChatMessage::user("are you there?"),
+            empty_calls,
+            ChatMessage::user("hello?"),
+        ]);
+        let snapshot = serde_json::to_string(&messages).unwrap();
+        for stream in [false, true] {
+            let r = OpenAiAdapter.render_request(&messages, &cfg(None), stream, Some("k"));
+            let sent = r.body["messages"].as_array().unwrap();
+            assert_eq!(sent.len(), messages.len());
+            assert_eq!(sent[6], json!({"role": "assistant", "content": ""}));
+            assert_eq!(
+                sent[8],
+                json!({"role": "assistant", "content": "", "tool_calls": []})
+            );
+            assert_eq!(sent[2]["content"], Value::Null);
+            assert!(sent[2].as_object().unwrap().contains_key("content"));
+            assert_eq!(sent[2]["tool_calls"][0]["id"], "call_1");
+            assert_eq!(
+                sent[4],
+                json!({"role": "assistant", "content": "21 degrees."})
+            );
+        }
+        assert_eq!(serde_json::to_string(&messages).unwrap(), snapshot);
+    }
+
+    /// Every message that is not a turn that said nothing goes out byte for byte as before
+    /// (#66): the `messages` the OpenAI wire sends are the history serialized as it is kept, for
+    /// every shape a session keeps and every request shape.
+    #[test]
+    fn openai_sends_every_other_message_as_it_is_kept() {
+        let mut function_call = said_nothing();
+        function_call.function_call = Some(FunctionCall {
+            name: "lookup".into(),
+            arguments: "{}".into(),
+        });
+        let mut function_result = ChatMessage::tool("call_2", "{}");
+        function_result.role = MessageRole::Function;
+        function_result.name = Some("lookup".into());
+        let mut named = ChatMessage::assistant("Hi, I'm Ada.");
+        named.name = Some("ada".into());
+        let mut tool_without_text = ChatMessage::tool("call_1", "");
+        tool_without_text.content = None;
+        let mut user_without_text = ChatMessage::user("");
+        user_without_text.content = None;
+        let mut system_without_text = ChatMessage::system("");
+        system_without_text.content = None;
+        let mut text_and_calls = tool_convo()[2].clone();
+        text_and_calls.content = Some("Let me check.".into());
+        let mut empty_text_and_calls = tool_convo()[2].clone();
+        empty_text_and_calls.content = Some(String::new());
+        let histories: Vec<Vec<ChatMessage>> = vec![
+            Vec::new(),
+            convo(),
+            tool_convo(),
+            vec![
+                ChatMessage::system("Be brief."),
+                ChatMessage::user("hi"),
+                ChatMessage::assistant(""),
+                ChatMessage::user("hm?"),
+            ],
+            vec![
+                ChatMessage::user("hi"),
+                ChatMessage::assistant("   "),
+                ChatMessage::user("?"),
+            ],
+            vec![ChatMessage::user("q"), function_call, function_result],
+            vec![
+                system_without_text,
+                user_without_text,
+                named,
+                text_and_calls,
+                tool_without_text,
+                empty_text_and_calls,
+                ChatMessage::tool("call_1", "{\"temp_c\": 21}"),
+            ],
+            vec![ChatMessage::user(
+                "dash \u{2014} \"quoted\" \\ tab\t line\n",
+            )],
+        ];
+        let mut reasoning = cfg(None);
+        reasoning.model = "o3-mini".into();
+        reasoning.max_tokens = Some(256);
+        reasoning.reasoning_effort = Some(ReasoningEffort::Low);
+        let mut tools = cfg(Some(AdapterKind::OpenAi));
+        tools.base_url = "http://127.0.0.1:8080/v1".into();
+        tools.temperature = Some(0.2);
+        tools.max_tokens = Some(256);
+        tools.tools = Some(vec![ToolDefinition::function(
+            "get_weather",
+            "weather",
+            json!({"type": "object"}),
+        )]);
+        tools.parallel_tool_calls = Some(false);
+        for c in [cfg(None), reasoning, tools] {
+            for messages in &histories {
+                for stream in [false, true] {
+                    let r = OpenAiAdapter.render_request(messages, &c, stream, Some("k"));
+                    let kept = serde_json::to_value(messages).unwrap();
+                    assert_eq!(r.body["messages"], kept);
+                    assert_eq!(
+                        serde_json::to_vec(&r.body["messages"]).unwrap(),
+                        serde_json::to_vec(&kept).unwrap()
+                    );
+                }
+            }
+        }
+    }
+
+    /// The Anthropic and Gemini wires already send a turn that said nothing as `"(empty)"`,
+    /// whether it is kept as `None` (a streamed reply) or as `""` (`commit_turn`, a non-streamed
+    /// `"content": ""`), so they need no change for #66.
+    #[test]
+    fn anthropic_and_gemini_send_a_turn_that_said_nothing_alike_however_it_is_kept() {
+        let history = |reply: ChatMessage| {
+            vec![
+                ChatMessage::system("Be brief."),
+                ChatMessage::user("q"),
+                reply,
+                ChatMessage::user("are you there?"),
+            ]
+        };
+        let render = |kind: AdapterKind, reply: ChatMessage| {
+            adapter_for(kind)
+                .render_request(&history(reply), &cfg(None), true, None)
+                .body
+        };
+        for kind in [AdapterKind::Anthropic, AdapterKind::Gemini] {
+            assert_eq!(
+                render(kind, said_nothing()),
+                render(kind, ChatMessage::assistant(""))
+            );
+        }
+        assert_eq!(
+            render(AdapterKind::Anthropic, said_nothing())["messages"][1],
+            json!({"role": "assistant", "content": [{"type": "text", "text": "(empty)"}]})
+        );
+        assert_eq!(
+            render(AdapterKind::Gemini, said_nothing())["contents"][1],
+            json!({"role": "model", "parts": [{"text": "(empty)"}]})
+        );
     }
 
     // --- OpenAI stream parity (incl. [DONE]) ---

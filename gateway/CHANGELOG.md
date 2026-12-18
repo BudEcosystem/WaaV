@@ -2,6 +2,12 @@
 
 All notable changes to WaaV Gateway will be documented in this file.
 
+## [Unreleased]
+
+### Bug Fixes
+
+- **A reply that said nothing no longer breaks the rest of the session on OpenAI-compatible servers** (#66). When a reasoning model spends the whole voice budget (`max_tokens`, 256 by default) on thinking, its reply has no text and no tool call. The next request sent that turn as `{"role": "assistant", "content": null}`. A proxy that writes the body again drops the `null`, llama.cpp then refuses the request ("Assistant message must contain either 'content' or 'tool_calls'!"), and mistral.rs refuses the `null` itself. The turn stayed in history, so every later turn failed with HTTP 400 and the caller heard the degradation message until the call ended. The OpenAI wire now sends an assistant turn with no content, no tool calls (or an empty list) and no function call as `"content": ""`, whatever put it in the history. Every other message is sent as before, including a tool-calling turn's `null`. The stored history is unchanged, and the Anthropic and Gemini wires already sent such a turn as `"(empty)"`.
+
 ## [1.4.0] - 2026-11-04
 
 Everything merged to `main` after 1.3.0 (#64). Upgrade notes: Bud deployments should deploy Bud's budmetrics reader (bud-runtime#3484) before this gateway, since per-turn records are renamed (below). Interaction mode on any deployment, with or without Bud, now starts a second task without asking when a request adds to the running one ("also", "while you're checking that") or names another identifier; asked "change it, or a second one?" before, a caller now gets both. A request containing "instead", "actually" or "make it" is still read as a change (#64).

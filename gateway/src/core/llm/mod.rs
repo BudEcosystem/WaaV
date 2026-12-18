@@ -2392,6 +2392,243 @@ mod tests {
         let bytes: &[u8] = &[];
         assert_eq!(find_utf8_boundary(bytes), 0);
     }
+
+    // --- a session whose model once said nothing (#66) ---
+
+    /// How the stub OpenAI-compatible server reads an assistant message.
+    #[derive(Clone, Copy, Debug)]
+    enum StrictServer {
+        /// llama.cpp behind a proxy that writes the body again from typed structs: the proxy
+        /// drops a `null`, and llama.cpp refuses an assistant message with neither `content`
+        /// nor `tool_calls` ("Assistant message must contain either 'content' or 'tool_calls'!").
+        LlamaCppBehindProxy,
+        /// mistral.rs: refuses an assistant message without tool calls whose content is `null`
+        /// or absent ("No content was provided, expected tool calls to be provided.").
+        MistralRs,
+    }
+
+    impl StrictServer {
+        fn refusal(self, message: &serde_json::Value) -> Option<&'static str> {
+            if message["role"] != "assistant" {
+                return None;
+            }
+            match self {
+                Self::LlamaCppBehindProxy => {
+                    let forwarded = |key: &str| message.get(key).is_some_and(|v| !v.is_null());
+                    (!forwarded("content") && !forwarded("tool_calls")).then_some(
+                        "Assistant message must contain either 'content' or 'tool_calls'!",
+                    )
+                }
+                Self::MistralRs => {
+                    let calls = message["tool_calls"]
+                        .as_array()
+                        .is_some_and(|calls| !calls.is_empty());
+                    (!calls && !message["content"].is_string())
+                        .then_some("No content was provided, expected tool calls to be provided.")
+                }
+            }
+        }
+    }
+
+    /// A stub chat server: the first request is answered with no speakable content (a reasoning
+    /// model whose thinking spent the whole `max_tokens`: `finish_reason: "length"`, `content`
+    /// `null`), every later one with "Paris.", unless its history holds an assistant message the
+    /// server refuses (HTTP 400). Streams when the request asks to. Returns the base URL and the
+    /// requests it was sent.
+    async fn start_strict_server(
+        server: StrictServer,
+    ) -> (String, Arc<parking_lot::Mutex<Vec<serde_json::Value>>>) {
+        use axum::response::IntoResponse;
+        use serde_json::json;
+        type Requests = Arc<parking_lot::Mutex<Vec<serde_json::Value>>>;
+        async fn chat(
+            axum::extract::State((server, requests)): axum::extract::State<(
+                StrictServer,
+                Requests,
+            )>,
+            axum::Json(request): axum::Json<serde_json::Value>,
+        ) -> axum::response::Response {
+            let first = {
+                let mut requests = requests.lock();
+                requests.push(request.clone());
+                requests.len() == 1
+            };
+            let messages = request["messages"].as_array().cloned().unwrap_or_default();
+            if let Some(refusal) = messages.iter().find_map(|m| server.refusal(m)) {
+                let error = json!({"error": {"code": 400, "message": refusal,
+                                             "type": "invalid_request_error"}});
+                return (axum::http::StatusCode::BAD_REQUEST, axum::Json(error)).into_response();
+            }
+            let (content, finish) = if first {
+                (None, "length")
+            } else {
+                (Some("Paris."), "stop")
+            };
+            if request["stream"] == true {
+                let chunk = |delta: serde_json::Value, finish: Option<&str>| {
+                    let chunk = json!({"id": "c", "object": "chat.completion.chunk", "created": 0,
+                        "model": "m", "choices": [{"index": 0, "delta": delta,
+                        "finish_reason": finish}]});
+                    format!("data: {chunk}\n\n")
+                };
+                let mut body = chunk(json!({"role": "assistant"}), None);
+                if let Some(text) = content {
+                    body += &chunk(json!({"content": text}), None);
+                }
+                body += &chunk(json!({}), Some(finish));
+                body += "data: [DONE]\n\n";
+                return (
+                    [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                    body,
+                )
+                    .into_response();
+            }
+            axum::Json(json!({
+                "id": "c", "object": "chat.completion", "created": 0, "model": "m",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": content},
+                             "finish_reason": finish}],
+            }))
+            .into_response()
+        }
+        let requests: Requests = Arc::default();
+        let app = axum::Router::new()
+            .route("/v1/chat/completions", axum::routing::post(chat))
+            .with_state((server, Arc::clone(&requests)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}/v1"), requests)
+    }
+
+    /// A reply that said nothing must not break the session (#66): the turns after it are
+    /// answered, the turn goes out with `content: ""`, and history keeps it as it came.
+    async fn the_turns_after_a_reply_that_said_nothing_are_answered(
+        server: StrictServer,
+        streaming: bool,
+    ) {
+        let (url, requests) = start_strict_server(server).await;
+        let llm = LlmClient::new(LlmClientConfig {
+            base_url: url,
+            api_key: Some("k".into()),
+            model: "m".into(),
+            max_tokens: Some(256),
+            streaming,
+            ..Default::default()
+        });
+        let cancel = CancellationToken::new();
+        let first = llm
+            .complete("s", "A hard question.", None, &cancel, None)
+            .await
+            .expect("turn 1 is answered, with nothing");
+        assert!(first.content.is_empty() && first.tool_calls.is_empty());
+        for (turn, question) in ["And the capital of France?", "Still there?"]
+            .into_iter()
+            .enumerate()
+        {
+            let reply = llm
+                .complete("s", question, None, &cancel, None)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "{server:?} streaming={streaming}: turn {} refused: {e}",
+                        turn + 2
+                    )
+                });
+            assert_eq!(reply.content, "Paris.");
+        }
+        let requests = requests.lock();
+        assert_eq!(requests.len(), 3);
+        for request in &requests[1..] {
+            assert_eq!(
+                request["messages"][1],
+                serde_json::json!({"role": "assistant", "content": ""})
+            );
+        }
+        let kept = llm.history_snapshot("s").await;
+        assert_eq!(kept.len(), 6);
+        assert_eq!(kept[1].role, MessageRole::Assistant);
+        assert_eq!(kept[1].content, None);
+        assert!(kept[1].tool_calls.is_none());
+        assert_eq!(kept[3].content.as_deref(), Some("Paris."));
+    }
+
+    #[tokio::test]
+    async fn llama_cpp_behind_a_proxy_answers_after_a_streamed_reply_that_said_nothing() {
+        the_turns_after_a_reply_that_said_nothing_are_answered(
+            StrictServer::LlamaCppBehindProxy,
+            true,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn llama_cpp_behind_a_proxy_answers_after_a_reply_that_said_nothing() {
+        the_turns_after_a_reply_that_said_nothing_are_answered(
+            StrictServer::LlamaCppBehindProxy,
+            false,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mistral_rs_answers_after_a_streamed_reply_that_said_nothing() {
+        the_turns_after_a_reply_that_said_nothing_are_answered(StrictServer::MistralRs, true).await;
+    }
+
+    #[tokio::test]
+    async fn mistral_rs_answers_after_a_reply_that_said_nothing() {
+        the_turns_after_a_reply_that_said_nothing_are_answered(StrictServer::MistralRs, false)
+            .await;
+    }
+
+    /// A turn that said nothing handed in with the context (a flow's `set_context`, interaction
+    /// mode dropping a tool call cut off by the token limit) is sent with `content: ""` too, and a
+    /// tool-calling turn with no content keeps its `null` (#66).
+    #[tokio::test]
+    async fn a_context_holding_a_turn_that_said_nothing_is_answered() {
+        for server in [StrictServer::LlamaCppBehindProxy, StrictServer::MistralRs] {
+            let (url, requests) = start_strict_server(server).await;
+            requests.lock().push(serde_json::Value::Null); // not the first request
+            let llm = LlmClient::new(LlmClientConfig {
+                base_url: url,
+                api_key: Some("k".into()),
+                model: "m".into(),
+                ..Default::default()
+            });
+            let mut nothing = ChatMessage::assistant("");
+            nothing.content = None;
+            let mut calls = nothing.clone();
+            calls.tool_calls = Some(vec![ToolCall {
+                id: "call_1".into(),
+                call_type: "function".into(),
+                function: FunctionCall {
+                    name: "get_weather".into(),
+                    arguments: "{}".into(),
+                },
+            }]);
+            let context = vec![
+                ChatMessage::system("Be brief."),
+                ChatMessage::user("Book a table."),
+                nothing,
+                ChatMessage::user("Weather in Paris?"),
+                calls,
+                ChatMessage::tool("call_1", "{\"temp_c\": 21}"),
+            ];
+            llm.set_context("s", context.clone()).await;
+            let reply = llm
+                .continue_from_history("s", None, &CancellationToken::new(), None)
+                .await
+                .unwrap_or_else(|e| panic!("{server:?}: refused: {e}"));
+            assert_eq!(reply.content, "Paris.");
+            let sent = requests.lock()[1]["messages"].clone();
+            assert_eq!(
+                sent[2],
+                serde_json::json!({"role": "assistant", "content": ""})
+            );
+            assert_eq!(sent[4], serde_json::to_value(&context[4]).unwrap());
+            assert_eq!(sent[4]["content"], serde_json::Value::Null);
+        }
+    }
 }
 
 #[cfg(test)]
